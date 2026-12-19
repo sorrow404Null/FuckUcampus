@@ -1,0 +1,29 @@
+{
+  "_comment": "请复制本文件为 config.json 后填写个人账号与密钥；config.json 已被 .gitignore 忽略。",
+  "accounts": [
+    {
+      "name": "main",
+      "username": "1145141919810",
+      "password": "your_password",
+      "course_index": 0
+    }
+  ],
+  "threads_per_account": 8,
+  "interval": 5,
+  "burst": 2,
+  "node_seconds": 300,
+  "duration": 0,
+  "verify_ssl": true,
+  "cookie_dir": "cookies",
+  "captcha": {
+    "api_url": ""
+  },
+  "course": {
+    "index": 0
+  },
+  "ai_base": "https://api.openai.com",
+  "ai_key": "",
+  "ai_models": [
+    "gpt-4o-mini"
+  ]
+}

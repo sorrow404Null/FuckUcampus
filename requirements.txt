@@ -1,0 +1,9 @@
+requests>=2.28
+websocket-client>=1.6
+pycryptodome>=3.19
+playwright>=1.40
+
+# 可选：本地验证码自动识别
+# ddddocr>=1.4.11
+# 可选：终端运行手动输入验证码时弹出图片预览
+# pillow>=9.0
