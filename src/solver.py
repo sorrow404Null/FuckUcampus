@@ -50,13 +50,58 @@ def _extract_text(node):
 def _extract_options(inner):
     """抽取选择题选项映射（如 {'A': '...', 'B': '...'}）。"""
     opts = {}
-    for o in inner.get("options") or []:
+    raw_opts = inner.get("options") or []
+    if not raw_opts:
+        kids = inner.get("children") or []
+        if len(kids) == 1 and isinstance(kids[0], dict):
+            raw_opts = kids[0].get("options") or []
+    for o in raw_opts:
         if isinstance(o, dict):
-            key = o.get("key") or o.get("value") or o.get("index")
+            key = None
+            for field in ("key", "value", "index"):
+                cand = o.get(field)
+                if cand not in (None, ""):
+                    key = cand
+                    break
             label = o.get("text") or o.get("content") or ""
             if key is not None:
                 opts[str(key).upper()] = re.sub(r"<[^>]+>", " ", str(label)).strip()
     return opts
+
+
+def _has_complete_official_answer(off_entry, blank_count):
+    """判断官方答案记录是否覆盖全部子题且每空均非空。"""
+    if not isinstance(off_entry, dict):
+        return False
+    raw = off_entry.get("answer")
+    if not raw:
+        return False
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return False
+    else:
+        return False
+    children = data.get("children") if isinstance(data, dict) else None
+    if not isinstance(children, list) or not children:
+        return False
+    need = max(1, int(blank_count or 0))
+    if len(children) < need:
+        return False
+    for i in range(need):
+        ch = children[i]
+        if not isinstance(ch, dict):
+            return False
+        ans = ch.get("answers")
+        if isinstance(ans, list):
+            if not any(x is not None and str(x).strip() != "" for x in ans):
+                return False
+        elif ans is None or str(ans).strip() == "":
+            return False
+    return True
 
 
 def build_questions(items):
@@ -90,37 +135,55 @@ def build_questions(items):
 class Pacer(object):
     """控制全局提交最小间隔（gap），并在命中服务端节流时整队暂停（cooldown）。"""
 
-    def __init__(self, gap=8.0, cooldown=300.0, log=None):
+    def __init__(self, gap=8.0, cooldown=300.0, log=None, stop=None):
         self.gap = float(gap)
         self.cooldown = float(cooldown)
         self.log = log or print
+        self.stop = stop
         self.lock = threading.Lock()
         self.next_at = 0.0
         self.blocked_until = 0.0
+        self._last_throttle = 0.0
+        self._last_log_at = 0.0
+
+    def _sleep(self, seconds):
+        if self.stop is not None:
+            self.stop.wait(seconds)
+        else:
+            time.sleep(seconds)
 
     def wait(self):
         while True:
+            if self.stop is not None and self.stop.is_set():
+                return None
+            should_log = False
             with self.lock:
                 now = time.time()
                 if now < self.blocked_until:
                     left = self.blocked_until - now
+                    if left > 60 and now - self._last_log_at >= 60.0:
+                        self._last_log_at = now
+                        should_log = True
                 elif now < self.next_at:
                     left = self.next_at - now
                 else:
                     self.next_at = now + self.gap
-                    return
-            time.sleep(min(5.0, max(0.2, left)))
-            if left > 60 and int(left) % 60 < 5:
+                    return now
+            if should_log:
                 self.log("[pacer] 节流冷却中，剩余 %d 秒" % left)
+            self._sleep(min(5.0, max(0.2, left)))
 
     def hit_throttle(self):
         with self.lock:
-            self.blocked_until = time.time() + self.cooldown
+            now = time.time()
+            self._last_throttle = now
+            self.blocked_until = max(self.blocked_until, now + self.cooldown)
             self.log("[pacer] 命中节流，全队暂停 %.0f 秒" % self.cooldown)
 
-    def note_ok(self):
+    def note_ok(self, dispatched_at=None):
         with self.lock:
-            self.blocked_until = 0.0
+            if dispatched_at is None or dispatched_at >= self._last_throttle:
+                self.blocked_until = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +197,8 @@ class BatchRunner(object):
         self.llm = llm
         self.cfg = cfg
         self.log = log
-        self.pacer = Pacer(cfg.get("gap", 8), cfg.get("cooldown", 300), log)
+        self.stop = threading.Event()
+        self.pacer = Pacer(cfg.get("gap", 8), cfg.get("cooldown", 300), log, stop=self.stop)
         self.lock = threading.Lock()
         self.ok = []
         self.manual = []
@@ -143,7 +207,6 @@ class BatchRunner(object):
         self.use_ai = cfg.get("use_ai", True)
         self.threads = max(1, int(cfg.get("threads", 3)))
         self.max_rounds = max(1, int(cfg.get("max_rounds", 4)))
-        self.stop = threading.Event()
 
     def _collect_answers(self, node, items, k, unit):
         """单次获取官方答案，仅针对官方答案缺失的题目调用 AI 补答。"""
@@ -155,7 +218,10 @@ class BatchRunner(object):
                 self.log("[batch] %s 官方答案失败: %s" % (node, e))
 
         qs = build_questions(items)
-        missing = [q for q in qs if not (official.get(q["quesId"]) or {}).get("answer")]
+        missing = [
+            q for q in qs
+            if not _has_complete_official_answer(official.get(q["quesId"]), q["blankCount"])
+        ]
         ai_ans = {}
         if missing and self.use_ai and self.llm:
             try:
@@ -189,23 +255,44 @@ class BatchRunner(object):
         return False
 
     def run_node(self, node, unit):
+        try:
+            items, k = self.c.content(node)
+        except Exception as e:
+            self._mark(self.failed, node, "取内容失败: %s" % e)
+            return
+
+        is_study = not items or not self._has_children(items)
+        body = None
+        qs = []
+        official = {}
+        ai_ans = {}
+        if not is_study:
+            try:
+                official, ai_ans, qs = self._collect_answers(node, items, k, unit)
+                body = self.c.build_submit_body(node, items, official, ai_answers=ai_ans)
+            except Exception as e:
+                self._mark(self.failed, node, "组装提交失败: %s" % e)
+                return
+
         for attempt in range(self.max_rounds):
             if self.stop.is_set():
                 return
-            try:
-                items, k = self.c.content(node)
-            except Exception as e:
-                self._mark(self.failed, node, "取内容失败: %s" % e)
-                return
 
             # 无子题（vocabulary / text / video 类）：直接走学习型提交才会记 pass
-            if not items or not self._has_children(items):
-                self.pacer.wait()
-                _, resp = self.c.complete_study_node(node, unit)
+            if is_study:
+                slot = self.pacer.wait()
+                if slot is None:
+                    return
+                try:
+                    _, resp = self.c.complete_study_node(node, unit)
+                except Exception as e:
+                    self.log("[batch] %s 第%d次学习型提交异常: %s" % (node, attempt + 1, e))
+                    self.stop.wait(2 + attempt * 3)
+                    continue
                 if self._is_throttle(resp):
                     self.pacer.hit_throttle()
                     continue
-                self.pacer.note_ok()
+                self.pacer.note_ok(slot)
                 ok = isinstance(resp, dict) and resp.get("code") == 0
                 self._mark(
                     self.ok if ok else self.failed,
@@ -214,30 +301,49 @@ class BatchRunner(object):
                 )
                 return
 
-            official, ai_ans, qs = self._collect_answers(node, items, k, unit)
-            body = self.c.build_submit_body(node, items, official, ai_answers=ai_ans)
-
-            self.pacer.wait()
-            _, resp = self.c.submit_body(body)
+            slot = self.pacer.wait()
+            if slot is None:
+                return
+            try:
+                _, resp = self.c.submit_body(body)
+            except Exception as e:
+                self.log("[batch] %s 第%d次提交异常: %s" % (node, attempt + 1, e))
+                self.stop.wait(2 + attempt * 3)
+                continue
             if self._is_throttle(resp):
                 self.pacer.hit_throttle()
                 continue
-            self.pacer.note_ok()
+            self.pacer.note_ok(slot)
 
             rc = resp.get("code") if isinstance(resp, dict) else None
             if rc == 0:
-                state = (resp.get("data") or {}).get("state") or {}
-                pct = state.get("score_pct") or state.get("real_score_pct") or state.get("score_avg") or 0
-                self._mark(self.ok, node, "计分提交成功 正确率 %.0f%%" % (float(pct) * 100))
+                data = resp.get("data")
+                state = data.get("state") if isinstance(data, dict) else {}
+                if not isinstance(state, dict):
+                    state = {}
+                raw_pct = state.get("score_pct") or state.get("real_score_pct") or state.get("score_avg") or 0
+                try:
+                    pct = float(raw_pct)
+                except (TypeError, ValueError):
+                    pct = 0.0
+                self._mark(self.ok, node, "计分提交成功 正确率 %.0f%%" % (pct * 100))
                 return
 
             if rc == COUNT_MISMATCH:
                 # 降级为学习型提交以记录学习行为，并保存题面与答案便于人工排查
-                self.pacer.wait()
-                _, r2 = self.c.complete_study_node(node, unit)
+                slot2 = self.pacer.wait()
+                if slot2 is None:
+                    return
+                try:
+                    _, r2 = self.c.complete_study_node(node, unit)
+                except Exception as e:
+                    self.log("[batch] %s 降级学习型提交异常: %s" % (node, e))
+                    self.stop.wait(2 + attempt * 3)
+                    continue
                 if self._is_throttle(r2):
                     self.pacer.hit_throttle()
                     continue
+                self.pacer.note_ok(slot2)
                 self._dump(node, body, qs, official, ai_ans)
                 self._mark(
                     self.manual,
@@ -247,14 +353,15 @@ class BatchRunner(object):
                 return
 
             self.log("[batch] %s 第%d次失败 code=%s %s" % (node, attempt + 1, rc, str(resp)[:120]))
-            time.sleep(2 + attempt * 3)
+            self.stop.wait(2 + attempt * 3)
 
         self._mark(self.failed, node, "重试用尽")
 
     def _dump(self, node, body, qs, official, ai_ans):
         try:
             os.makedirs("answers", exist_ok=True)
-            out_path = os.path.join("answers", "%s.json" % node)
+            safe_node = re.sub(r"[^0-9A-Za-z_.-]", "_", str(node))
+            out_path = os.path.join("answers", "%s.json" % safe_node)
             with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -291,13 +398,23 @@ class BatchRunner(object):
                     if not q:
                         return
                     node, unit = q.pop(0)
-                self.run_node(node, unit)
+                try:
+                    self.run_node(node, unit)
+                except Exception as e:
+                    self._mark(self.failed, node, "异常: %s" % e)
 
         ths = [threading.Thread(target=worker, daemon=True) for _ in range(self.threads)]
         for t in ths:
             t.start()
-        for t in ths:
-            t.join()
+        try:
+            while any(t.is_alive() for t in ths):
+                for t in ths:
+                    t.join(timeout=0.5)
+        except KeyboardInterrupt:
+            self.log("[batch] 收到中断信号，正在停止工作线程…")
+            self.stop.set()
+            for t in ths:
+                t.join(timeout=3.0)
         return self.ok, self.manual, self.failed
 
     def verify(self):
@@ -310,7 +427,7 @@ class BatchRunner(object):
             per[v["unit"]][1] += 1
             if v["pass"]:
                 per[v["unit"]][0] += 1
-        for u in sorted(per, key=lambda x: (len(x), x)):
+        for u in sorted(per, key=lambda x: (len(x or ""), x or "")):
             self.log("   %-4s %d/%d" % (u, per[u][0], per[u][1]))
         return lf
 
@@ -343,7 +460,8 @@ def export_answers(client, output_dir="answers", threads=3, log=None):
                 off = client.official_answers(node, k) if items else {}
                 qs = build_questions(items)
                 rec = {"node": node, "unit": lf[node]["unit"], "items": []}
-                for it, qq in zip(items, qs):
+                for qq in qs:
+                    it = qq["raw"]
                     a = (off.get(str(it.get("quesId"))) or {}).get("answer", "")
                     rec["items"].append({
                         "quesId": it.get("quesId"),
@@ -351,7 +469,8 @@ def export_answers(client, output_dir="answers", threads=3, log=None):
                         "stem": qq["stem"][:400],
                         "answer": a,
                     })
-                out_file = os.path.join(output_dir, "%s.json" % node)
+                safe_node = re.sub(r"[^0-9A-Za-z_.-]", "_", str(node))
+                out_file = os.path.join(output_dir, "%s.json" % safe_node)
                 with open(out_file, "w", encoding="utf-8") as f:
                     json.dump(rec, f, ensure_ascii=False, indent=1)
                 with lock:
@@ -369,7 +488,7 @@ def export_answers(client, output_dir="answers", threads=3, log=None):
     for t in ths:
         t.join()
 
-    rows.sort(key=lambda r: (len(r["unit"]), r["unit"], r["node"]))
+    rows.sort(key=lambda r: (len(r["unit"] or ""), r["unit"] or "", r["node"] or ""))
     course_title = client.course.get("name") or client.course.get("course_name") or "课程"
     report_path = os.path.join(output_dir, "report.md")
     with open(report_path, "w", encoding="utf-8") as f:

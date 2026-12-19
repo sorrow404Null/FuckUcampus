@@ -68,11 +68,20 @@ class SioClient(object):
         if sslopt is not None:
             kw["sslopt"] = sslopt
 
-        self.ws = websocket.create_connection(self.url, **kw)
-        self.ws.settimeout(self.timeout)
-        first = self.ws.recv()
-        if not isinstance(first, str) or not first.startswith("0"):
-            raise SioError("engine.io 握手失败: %r" % (first,))
+        try:
+            self.ws = websocket.create_connection(self.url, **kw)
+            self.ws.settimeout(self.timeout)
+            first = self.ws.recv()
+            if isinstance(first, bytes):
+                first = first.decode("utf-8", "ignore")
+            if not isinstance(first, str) or not first.startswith("0"):
+                raise SioError("engine.io 握手失败: %r" % (first,))
+        except SioError:
+            self.close()
+            raise
+        except Exception as e:
+            self.close()
+            raise SioError("connect 失败: %s" % e)
         try:
             info = json.loads(first[1:])
             self.sid = info.get("sid")
@@ -87,7 +96,10 @@ class SioClient(object):
         """加入目标 Socket.IO namespace 并等待服务端 40 确认包。"""
         if self.ws is None:
             raise SioError("尚未连接")
-        self.ws.send("40%s?%s," % (self.ns, query))
+        try:
+            self.ws.send("40%s?%s," % (self.ns, query))
+        except Exception as e:
+            raise SioError("join send 失败: %s" % e)
         deadline = time.time() + self.timeout
         while time.time() < deadline:
             pkt = self._recv_raw(deadline - time.time())
@@ -96,7 +108,7 @@ class SioClient(object):
             if pkt.startswith("40" + self.ns):
                 self.log("[sio] 房间已加入 %s" % self.ns)
                 return pkt
-            if pkt.startswith("44" + self.ns):
+            if pkt.startswith("44"):
                 raise SioError("namespace 拒绝: %s" % pkt[:200])
         raise SioError("join 超时")
 
@@ -119,7 +131,7 @@ class SioClient(object):
             raise SioError("连接已关闭")
         try:
             if timeout is not None:
-                self.ws.settimeout(max(0.5, timeout))
+                self.ws.settimeout(max(0.05, timeout))
             pkt = self.ws.recv()
         except websocket.WebSocketTimeoutException:
             return None
@@ -128,8 +140,13 @@ class SioClient(object):
 
         if isinstance(pkt, bytes):
             pkt = pkt.decode("utf-8", "ignore")
+        if not pkt:
+            raise SioError("连接已断开")
         if pkt == "2":  # 兼容服务端发来的 ping，回复 pong
-            self.ws.send("3")
+            try:
+                self.ws.send("3")
+            except Exception as e:
+                raise SioError("发送 pong 失败: %s" % e)
             self.last_ping = time.time()
             return None
         if pkt == "3":  # 服务端返回的 pong，直接消化
@@ -179,6 +196,9 @@ class SioClient(object):
                 continue
             if pkt.startswith(prefix):
                 raw = pkt[len(prefix):]
+                if raw and raw[0].isdigit():
+                    self.log("[sio] <- %s" % pkt[:300])
+                    continue
                 try:
                     return json.loads(raw) if raw.strip() else None
                 except Exception:

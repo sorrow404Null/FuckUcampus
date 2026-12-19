@@ -34,7 +34,7 @@ SYSTEM_PROMPT = """你是大学英语教材答题助手，请根据题干和选�
 def _extract_json(text):
     """容错解析模型返回的 JSON 文本（自动剥离 markdown fence 与前后杂文）。"""
     text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.M | re.I).strip()
     try:
         return json.loads(text)
     except Exception:
@@ -45,32 +45,40 @@ def _extract_json(text):
             return json.loads(m.group(0))
         except Exception:
             pass
+    decoder = json.JSONDecoder()
+    for m_brace in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text, m_brace.start())
+            if isinstance(obj, (dict, list)):
+                return obj
+        except Exception:
+            continue
     return None
 
 
 class LLM(object):
     """线程安全的 OpenAI 兼容客户端，支持多模型降级与临时冷却退避。"""
 
-    def __init__(self, base=None, key=None, models=None, timeout=120, log=None):
+    def __init__(self, base=None, key=None, models=None, timeout=120, log=None,
+                 verify_ssl=True):
         resolved_base = (
             base
             or os.environ.get("UCAMP_AI_BASE")
             or os.environ.get("OPENAI_BASE_URL")
             or DEFAULT_BASE
         )
-        if key is not None:
-            resolved_key = key
-        else:
-            resolved_key = (
-                os.environ.get("UCAMP_AI_KEY")
-                or os.environ.get("OPENAI_API_KEY")
-                or DEFAULT_KEY
-            )
+        resolved_key = (
+            (str(key).strip() if key is not None else "")
+            or os.environ.get("UCAMP_AI_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or DEFAULT_KEY
+        )
 
         self.base = str(resolved_base).rstrip("/")
         self.key = str(resolved_key or "").strip()
         self.models = list(models) if models else list(DEFAULT_MODELS)
         self.timeout = timeout
+        self.verify_ssl = bool(verify_ssl)
         self.log = log or print
         self.h = {
             "Authorization": "Bearer " + self.key,
@@ -79,6 +87,13 @@ class LLM(object):
         self._lock = threading.Lock()
         self._fail_counts = {}
         self._cooldown_until = {}
+
+    def _endpoint(self):
+        if self.base.endswith("/chat/completions"):
+            return self.base
+        if self.base.endswith("/v1"):
+            return self.base + "/chat/completions"
+        return self.base + "/v1/chat/completions"
 
     def _call(self, model, messages, temperature=0.1, max_tokens=2000, json_mode=False):
         body = {
@@ -90,15 +105,19 @@ class LLM(object):
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         r = requests.post(
-            self.base + "/v1/chat/completions",
+            self._endpoint(),
             headers=self.h,
             json=body,
             timeout=self.timeout,
+            verify=self.verify_ssl,
         )
         if r.status_code != 200:
             raise RuntimeError("HTTP %s %s" % (r.status_code, r.text[:200]))
         j = r.json()
-        return (j.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        choices = j.get("choices") or []
+        first = choices[0] if choices and isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        return msg.get("content") or ""
 
     def _pick_candidates(self):
         """返回当前可用的模型列表；若全在冷却中，则优先选最早解除冷却的模型。"""
@@ -153,11 +172,22 @@ class LLM(object):
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user},
         ])
+        out = out or ""
         data = _extract_json(out)
         if not data:
             raise RuntimeError("AI 返回无法解析为 JSON: %s" % out[:300])
+        if isinstance(data, dict):
+            items = data.get("answers")
+        elif isinstance(data, list):
+            items = data
+        else:
+            items = None
+        if not isinstance(items, list):
+            raise RuntimeError("AI 返回 JSON 缺少 answers 列表: %s" % out[:300])
         ans = {}
-        for item in data.get("answers", []):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
             qid = str(item.get("quesId") or "")
             if qid:
                 ans[qid] = item.get("value")

@@ -18,15 +18,16 @@
 
 ```text
 ucampus-multithread/
-├── cli.py               命令行入口（scan / time / solve / export）
-├── run.sh               一键启动：自动创建 .venv 并安装依赖，再调用 cli.py
-├── config.py            接口常量、配置加载、线程安全日志
-├── captcha.py           验证码识别（打码平台 → ddddocr → 手动输入）
-├── socketio_client.py   手写的 Engine.IO v3 / Socket.IO v2 客户端
-├── ai_solver.py         OpenAI 兼容 AI 答题引擎（多模型降级）
-├── client.py            核心客户端：登录 / 课程 / 进度 / 题目解密 / 提交
-├── solver.py            批量完成任务点 + 限流器 + 答题卡导出
-├── timer.py             多线程计时上报
+├── src/
+│   ├── cli.py               命令行入口（scan / time / solve / export）
+│   ├── config.py            接口常量、配置加载、线程安全日志
+│   ├── captcha.py           验证码识别（打码平台 → ddddocr → 手动输入）
+│   ├── socketio_client.py   手写的 Engine.IO v3 / Socket.IO v2 客户端
+│   ├── ai_solver.py         OpenAI 兼容 AI 答题引擎（多模型降级）
+│   ├── client.py            核心客户端：登录 / 课程 / 进度 / 题目解密 / 提交
+│   ├── solver.py            批量完成任务点 + 限流器 + 答题卡导出
+│   └── timer.py             多线程计时上报
+├── run.sh               一键启动：自动创建 .venv 并安装依赖，再调用 src/cli.py
 ├── config.example.json  配置模板（复制为 config.json 使用）
 ├── requirements.txt
 ├── PROTOCOL.md          计分提交协议说明

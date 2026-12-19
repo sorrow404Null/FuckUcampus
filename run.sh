@@ -9,4 +9,4 @@ if [ ! -x "$PY" ]; then
   ./.venv/bin/pip -q install -r requirements.txt
 fi
 
-exec "$PY" cli.py "$@"
+exec "$PY" src/cli.py "$@"

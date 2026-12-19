@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""命令行入口：python cli.py <子命令> [参数]（或 ./run.sh <子命令> [参数]）。
+"""命令行入口：python src/cli.py <子命令> [参数]（或 ./run.sh <子命令> [参数]）。
 
 面向 U校园 5.0 / AI 版（ucloud.unipus.cn + ucontent.unipus.cn）：
     scan     登录并统计课程目录、任务点完成情况
@@ -8,10 +8,10 @@
     export   导出未完成计分任务点的官方答案为本地答题卡
 
 示例：
-    python cli.py scan
-    python cli.py time -t 8 --duration 600
-    python cli.py solve -t 2 --gap 10 --limit 5
-    python cli.py scan --user 13800138000 --pass your_password
+    python src/cli.py scan
+    python src/cli.py time -t 8 --duration 600
+    python src/cli.py solve -t 2 --gap 10 --limit 5
+    python src/cli.py scan --user 13800138000 --pass your_password
 """
 import argparse
 import os
@@ -26,9 +26,18 @@ from timer import TimerFarm
 
 def _get_client(args, cfg, log):
     """登录 → 拉教程列表 → 选课 → 读取缓存 token，返回就绪的 CloudClient。"""
-    acc = cfg["accounts"][0] if cfg.get("accounts") else {}
-    user = args.user or acc.get("username")
-    pwd = args.password or acc.get("password")
+    accounts = [a for a in (cfg.get("accounts") or []) if isinstance(a, dict)]
+    if args.user:
+        acc = next(
+            (a for a in accounts if args.user in (a.get("username"), a.get("name"))),
+            {},
+        )
+        user = acc.get("username") or args.user
+        pwd = args.password or acc.get("password")
+    else:
+        acc = accounts[0] if accounts else {}
+        user = acc.get("username")
+        pwd = args.password or acc.get("password")
     if not user or not pwd:
         raise SystemExit("缺少账号：请使用 --user/--pass，或在 config.json 的 accounts[0] 中配置")
 
@@ -48,7 +57,7 @@ def _get_client(args, cfg, log):
     elif acc.get("course_index") is not None:
         idx = acc["course_index"]
     else:
-        idx = cfg.get("course", {}).get("index", 0)
+        idx = (cfg.get("course") or {}).get("index", 0)
 
     c.pick_course(
         index=int(idx or 0),
@@ -74,6 +83,7 @@ def _build_llm(args, cfg, log):
         key=args.ai_key or cfg.get("ai_key") or None,
         models=models,
         log=log,
+        verify_ssl=bool(cfg.get("verify_ssl", True)),
     )
 
 
@@ -116,7 +126,7 @@ def cmd_scan(args, cfg, log):
     by_unit = {}
     for v in todo.values():
         by_unit[v["unit"]] = by_unit.get(v["unit"], 0) + 1
-    for u in sorted(by_unit, key=lambda x: (len(x), x)):
+    for u in sorted(by_unit, key=lambda x: (len(x or ""), x or "")):
         log("  %-4s 未完成 %d" % (u, by_unit[u]))
     log("=" * 60)
     return 0
@@ -138,11 +148,18 @@ def cmd_time(args, cfg, log):
         "verify_ssl": cfg.get("verify_ssl", True),
     }
     farm = TimerFarm(c, micros, tcfg, log)
+    threads = max(1, int(args.threads or cfg.get("threads_per_account", 8) or 1))
     st = farm.run(
-        threads=args.threads or cfg.get("threads_per_account", 8),
+        threads=threads,
         duration=float(duration or 0),
     )
-    log("[timer] 结束：%s" % {k: v for k, v in st.items() if k != "lock"})
+    with st["lock"]:
+        snap = {
+            k: dict(v) if isinstance(v, dict) else v
+            for k, v in st.items()
+            if k != "lock"
+        }
+    log("[timer] 结束：%s" % snap)
     return 0
 
 
@@ -158,7 +175,7 @@ def cmd_solve(args, cfg, log):
         todo = [x for x in todo if x[1] == args.unit]
     if args.only_required:
         todo = [x for x in todo if leafs[x[0]]["required"]]
-    if args.limit:
+    if args.limit and args.limit > 0:
         todo = todo[:args.limit]
 
     log("[solve] 待完成 %d 个任务点，并发 %d，提交间隔 %.0fs" % (len(todo), args.threads, args.gap))

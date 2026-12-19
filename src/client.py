@@ -9,8 +9,10 @@
     - 计分提交（submitType=1，支持官方答案与 AI 补答融合）与学习型提交（submitType=2）
 """
 import base64
+import copy
 import json
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -30,7 +32,7 @@ class CloudError(Exception):
 
 def decrypt_blob(payload, k):
     """将接口返回的 AES-ECB 加密串（unipus.<hex>）解密为 dict/list。"""
-    if not isinstance(payload, str) or not payload.startswith("unipus."):
+    if not isinstance(payload, str) or not payload.startswith("unipus.") or k is None:
         return None
     try:
         from Crypto.Cipher import AES
@@ -38,7 +40,13 @@ def decrypt_blob(payload, k):
         raise CloudError("缺少依赖 pycryptodome，请运行 pip install pycryptodome") from e
 
     key = ("1a2b3c4d" + str(k)).encode("utf-8")[:16]
+    if len(key) != 16:
+        raise CloudError("解密密钥长度不足")
     raw = bytes.fromhex(payload[7:])
+    if not raw:
+        return None
+    if len(raw) % 16 != 0:
+        raise CloudError("密文长度非法")
     txt = AES.new(key, AES.MODE_ECB).decrypt(raw).decode("utf-8", "ignore")
     # 兼容零填充及常见 PKCS#7 尾部控制字符
     txt = txt.rstrip("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10")
@@ -60,6 +68,9 @@ class CloudClient(object):
         self.s.verify = verify_ssl
         self._main_tid = threading.get_ident()
         self._local = threading.local()
+        self._session_lock = threading.Lock()
+        self._token_lock = threading.Lock()
+        self._catalog_lock = threading.Lock()
         self._captcha_solver = CaptchaSolver(captcha_cfg, log=self.log)
 
         self.openid = None
@@ -74,6 +85,19 @@ class CloudClient(object):
     # ------------------------------------------------------------------
     # 线程隔离 Session 与带重试的 HTTP 请求层
     # ------------------------------------------------------------------
+    def _get_cookie(self, name):
+        """从 cookiejar 安全读取同名 Cookie，避免多域名冲突抛出 CookieConflictError。"""
+        preferred = None
+        fallback = None
+        for c in list(self.s.cookies):
+            if c.name == name and c.value:
+                domain = (c.domain or "").lower()
+                if domain.endswith("unipus.cn"):
+                    preferred = c.value
+                else:
+                    fallback = c.value
+        return preferred or fallback
+
     def _get_session(self):
         """主线程复用 self.s；子线程按需克隆独立 Session 以避免并发竞态。"""
         if threading.get_ident() == self._main_tid:
@@ -81,10 +105,11 @@ class CloudClient(object):
         sess = getattr(self._local, "session", None)
         if sess is None:
             sess = requests.Session()
-            sess.headers.update(self.s.headers)
             sess.verify = self.verify_ssl
-            cookies_dict = requests.utils.dict_from_cookiejar(self.s.cookies)
-            sess.cookies.update(requests.utils.cookiejar_from_dict(cookies_dict))
+            with self._session_lock:
+                sess.headers.update(self.s.headers)
+                for c in list(self.s.cookies):
+                    sess.cookies.set_cookie(copy.copy(c))
             self._local.session = sess
         return sess
 
@@ -136,7 +161,10 @@ class CloudClient(object):
 
     def _fetch_and_solve_captcha(self):
         r = self.s.post(SSO_CAPTCHA, timeout=25)
-        data = r.json()
+        try:
+            data = r.json()
+        except Exception:
+            raise CloudError("验证码接口返回非 JSON: %s" % r.text[:200])
         if data.get("code") != "0" or not data.get("rs"):
             raise CloudError("获取验证码失败: %s" % data.get("msg"))
         rs = data["rs"]
@@ -163,14 +191,15 @@ class CloudClient(object):
 
         rs = data["rs"]
         self.openid = rs["openid"]
-        self.jwt = self.s.cookies.get("jwt")
+        self.jwt = self._get_cookie("jwt") or rs.get("jwt")
         self.log("[cloud] 登录成功 openid=%s" % self.openid)
-        self.s.get(
+        self._get(
             TICKET_LOGIN,
             params={"school_id": "", "ticket": rs["serviceTicket"]},
             timeout=25,
         )
-        self.s.get(UCLOUD + "/home?ticket=" + rs["serviceTicket"], timeout=25)
+        self._get(UCLOUD + "/home", params={"ticket": rs["serviceTicket"]}, timeout=25)
+        self.jwt = self._get_cookie("jwt") or self.jwt
         self._load_user()
         # 登录完成后清理工作线程缓存，确保新 Cookie 同步生效
         self._local = threading.local()
@@ -196,7 +225,8 @@ class CloudClient(object):
     # annotator token 管理（缓存 + Playwright 抓取）
     # ------------------------------------------------------------------
     def token_path(self):
-        return os.path.join(self.cache_dir, "annotator_%s.json" % self.username)
+        safe_user = re.sub(r"[^0-9A-Za-z_.-]", "_", self.username)
+        return os.path.join(self.cache_dir, "annotator_%s.json" % safe_user)
 
     def load_token(self):
         p = self.token_path()
@@ -224,37 +254,59 @@ class CloudClient(object):
             exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp", 0)
         except Exception:
             exp = 0
-        with open(self.token_path(), "w", encoding="utf-8") as f:
+        path = self.token_path()
+        with open(path, "w", encoding="utf-8") as f:
             json.dump({"token": token, "exp": exp}, f)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
 
-    def harvest_token(self, headless=True):
+    def harvest_token(self, headless=None):
         """打开一次无头浏览器进入课程详情页，拦截并缓存 x-annotator-auth-token。"""
         from playwright.sync_api import sync_playwright
 
+        if headless is None:
+            headless = not os.environ.get("UCAMP_HEADED")
         if not self.course.get("resource_row_id"):
-            self.load_courses()
+            self.pick_course()
         url = "%s/app/cmgt/resource-detail/%s" % (UCLOUD, self.course["resource_row_id"])
-        cj = self.s.cookies.get_dict()
+        pw_cookies = [
+            {
+                "name": c.name,
+                "value": c.value,
+                "domain": c.domain or ".unipus.cn",
+                "path": c.path or "/",
+                "secure": bool(c.secure),
+            }
+            for c in list(self.s.cookies)
+        ]
         found = {"token": None}
 
         with sync_playwright() as p:
             b = p.chromium.launch(headless=headless, args=["--mute-audio"])
-            ctx = b.new_context(locale="zh-CN")
-            ctx.add_cookies([
-                {"name": k, "value": v, "domain": ".unipus.cn", "path": "/", "secure": True}
-                for k, v in cj.items()
-            ])
-            pg = ctx.new_page()
+            try:
+                ctx = b.new_context(
+                    locale="zh-CN",
+                    ignore_https_errors=not self.verify_ssl,
+                )
+                if pw_cookies:
+                    ctx.add_cookies(pw_cookies)
+                pg = ctx.new_page()
 
-            def on_req(req):
-                t = req.headers.get("x-annotator-auth-token")
-                if t and not found["token"]:
-                    found["token"] = t
+                def on_req(req):
+                    t = req.headers.get("x-annotator-auth-token")
+                    if t and not found["token"]:
+                        found["token"] = t
 
-            pg.on("request", on_req)
-            pg.goto(url, wait_until="domcontentloaded", timeout=90000)
-            pg.wait_for_timeout(8000)
-            b.close()
+                pg.on("request", on_req)
+                pg.goto(url, wait_until="domcontentloaded", timeout=90000)
+                for _ in range(30):
+                    if found["token"]:
+                        break
+                    pg.wait_for_timeout(500)
+            finally:
+                b.close()
 
         if not found["token"]:
             raise CloudError("没能抓到 x-annotator-auth-token（可设置 UCAMP_HEADED=1 观察页面）")
@@ -318,6 +370,11 @@ class CloudClient(object):
                 picked = c
                 break
         if picked is None:
+            if instance_id or course_resource_id:
+                raise CloudError(
+                    "未找到匹配的教程: instance_id=%s, course_resource_id=%s"
+                    % (instance_id, course_resource_id)
+                )
             picked = self.courses[max(0, min(index, len(self.courses) - 1))]
 
         picked["cid"] = picked.get("class_id")
@@ -327,8 +384,9 @@ class CloudClient(object):
         return self.course
 
     def headers(self):
-        if not self.annotator and not self.load_token():
-            self.harvest_token()
+        with self._token_lock:
+            if not self.annotator and not self.load_token():
+                self.harvest_token()
         school = self.user.get("school")
         return {
             "authorization": self.jwt or "",
@@ -344,21 +402,33 @@ class CloudClient(object):
         }
 
     def catalog(self, force=False):
-        if self._catalog is not None and not force:
+        with self._catalog_lock:
+            if self._catalog is not None and not force:
+                return self._catalog
+            inst = self.course["instance_id"]
+            r = self._get(
+                "%s/course/api/course/%s/default" % (UCONTENT, inst),
+                headers=self.headers(),
+                timeout=30,
+            )
+            try:
+                j = r.json()
+            except Exception:
+                raise CloudError("课程目录返回非 JSON: %s" % r.text[:200])
+            if not isinstance(j, dict) or "course" not in j:
+                raise CloudError("课程目录响应异常: %s" % str(j)[:200])
+            try:
+                self._course_ver = int(j.get("version") or 1)
+            except Exception:
+                self._course_ver = 1
+            raw_course = j["course"]
+            if isinstance(raw_course, str):
+                self._catalog = json.loads(raw_course)
+            elif isinstance(raw_course, dict):
+                self._catalog = raw_course
+            else:
+                raise CloudError("课程目录 course 字段异常: %r" % (type(raw_course).__name__,))
             return self._catalog
-        inst = self.course["instance_id"]
-        r = self._get(
-            "%s/course/api/course/%s/default" % (UCONTENT, inst),
-            headers=self.headers(),
-            timeout=30,
-        )
-        j = r.json()
-        try:
-            self._course_ver = int(j.get("version") or 1)
-        except Exception:
-            self._course_ver = 1
-        self._catalog = json.loads(j["course"])
-        return self._catalog
 
     def course_version(self):
         """获取并缓存当前课程的 version 编号（供提交协议 thirdPartyJudges 使用）。"""
@@ -405,16 +475,20 @@ class CloudClient(object):
         out = {}
         for u in self.catalog().get("units") or []:
             unit = u.get("url")
+            if not unit:
+                continue
             rt = self.progress(unit)
             for leaf, meta in (rt.get("leafs") or {}).items():
+                if not isinstance(meta, dict):
+                    continue
                 st = meta.get("strategies") or {}
                 state = meta.get("state") or {}
                 out[leaf] = {
                     "unit": unit,
-                    "pass": state.get("pass", 0),
-                    "duration": meta.get("duration", 0),
-                    "required": st.get("required", False),
-                    "min_score": st.get("min_score_pct", 0),
+                    "pass": state.get("pass") or 0,
+                    "duration": meta.get("duration") or 0,
+                    "required": bool(st.get("required")),
+                    "min_score": st.get("min_score_pct") or 0,
                     "tab_type": meta.get("tab_type"),
                 }
         return out
@@ -425,10 +499,20 @@ class CloudClient(object):
     def content(self, node):
         inst = self.course["instance_id"]
         r = self._get(CONTENT.format(tid=inst, node=node), headers=self.headers(), timeout=25)
-        j = r.json()
-        if not j.get("content"):
-            return [], j.get("k")
-        return decrypt_blob(j["content"], j["k"]) or [], j.get("k")
+        try:
+            j = r.json()
+        except Exception:
+            raise CloudError("content 返回非 JSON: %s" % r.text[:200])
+        if not isinstance(j, dict):
+            raise CloudError("content 响应异常: %s" % str(j)[:200])
+        k = j.get("k")
+        raw_content = j.get("content")
+        if not raw_content:
+            return [], k
+        if isinstance(raw_content, list):
+            return raw_content, k
+        items = decrypt_blob(raw_content, k)
+        return (items if isinstance(items, list) else []), k
 
     def official_answers(self, node, k):
         inst = self.course["instance_id"]
@@ -437,11 +521,27 @@ class CloudClient(object):
             headers=self.headers(),
             timeout=25,
         )
-        data = (r.json() or {}).get("data")
+        try:
+            j = r.json()
+        except Exception:
+            raise CloudError("official_answers 返回非 JSON: %s" % r.text[:200])
+        if not isinstance(j, dict):
+            return {}
+        data = j.get("data")
         if not data:
             return {}
-        items = decrypt_blob(data, k) or []
-        return {str(x.get("quesId")): x for x in items}
+        k = k or j.get("k")
+        if isinstance(data, list):
+            items = data
+        else:
+            items = decrypt_blob(data, k)
+        if not isinstance(items, list):
+            return {}
+        return {
+            str(x.get("quesId")): x
+            for x in items
+            if isinstance(x, dict) and x.get("quesId") is not None
+        }
 
     def submit(self, node, ques_datas, submit_type=1, unit=None, extra=None):
         """通用提交入口；学习型空提交优先调用 complete_study_node()。"""
@@ -462,7 +562,10 @@ class CloudClient(object):
         if extra:
             body.update(extra)
         r = self._post(SUBMIT_API, json=body, headers=self.headers(), timeout=30)
-        return r.status_code, r.json() if r.text[:1] == "{" else r.text
+        try:
+            return r.status_code, r.json()
+        except Exception:
+            return r.status_code, r.text[:300]
 
     def complete_study_node(self, node, unit=""):
         """学习型任务点（text / video / v3vocabulary 等无题页）：空 quesDatas + submitType=2。"""
@@ -504,17 +607,28 @@ class CloudClient(object):
             kids = inner.get("children") or []
             qid = str(it.get("quesId") or "")
             off = official.get(qid) or {}
-            try:
-                ans_children = json.loads(off.get("answer") or "{}").get("children") or []
-            except Exception:
+            off_answer = off.get("answer")
+            if isinstance(off_answer, dict):
+                ans_obj_raw = off_answer
+            else:
+                try:
+                    ans_obj_raw = json.loads(off_answer or "{}")
+                except Exception:
+                    ans_obj_raw = {}
+            ans_children = ans_obj_raw.get("children") if isinstance(ans_obj_raw, dict) else []
+            if not isinstance(ans_children, list):
                 ans_children = []
             ai_val = ai_answers.get(qid)
 
             child_objs = []
             for i, kd in enumerate(kids):
                 vals = []
-                if i < len(ans_children):
-                    vals = ans_children[i].get("answers") or []
+                if i < len(ans_children) and isinstance(ans_children[i], dict):
+                    raw_vals = ans_children[i].get("answers")
+                    if isinstance(raw_vals, list):
+                        vals = [x for x in raw_vals if x is not None and str(x).strip() != ""]
+                    elif raw_vals is not None and str(raw_vals).strip() != "":
+                        vals = [str(raw_vals).strip()]
                 if not vals:
                     vals = self._pick_ai_child_vals(ai_val, i, len(kids))
 

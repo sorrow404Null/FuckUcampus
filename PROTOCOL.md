@@ -1,7 +1,7 @@
 # 计分提交协议说明
 
 本文记录 U校园 5.0 播放器发出的计分提交请求（`POST /course/api/v3/newExploration/submit`）的字段结构，
-对应实现见 [`client.py`](client.py) 的 `CloudClient.build_submit_body()` 和 [`solver.py`](solver.py) 的 `BatchRunner`。
+对应实现见 [`src/client.py`](src/client.py) 的 `CloudClient.build_submit_body()` 和 [`src/solver.py`](src/solver.py) 的 `BatchRunner`。
 
 > 下文所有 ID 均为占位符。
 
@@ -60,4 +60,4 @@
 ## 答案来源
 
 1. 官方答案接口：`GET /course/api/v3/answer/{inst}/{node}/default`（AES-ECB 加密，与 content 接口同一个 key）
-2. 官方答案缺失时：调用 OpenAI 兼容模型补答（见 [`ai_solver.py`](ai_solver.py)）
+2. 官方答案缺失时：调用 OpenAI 兼容模型补答（见 [`src/ai_solver.py`](src/ai_solver.py)）

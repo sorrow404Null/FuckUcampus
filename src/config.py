@@ -9,6 +9,7 @@
 import copy
 import json
 import os
+import sys
 import threading
 import time
 
@@ -105,11 +106,14 @@ def load_config(path):
     if path and os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
             user = json.load(f)
-        for k, v in user.items():
-            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                cfg[k].update(v)
-            else:
-                cfg[k] = v
+        if isinstance(user, dict):
+            for k, v in user.items():
+                if v is None and isinstance(cfg.get(k), dict):
+                    continue
+                if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
     return cfg
 
 
@@ -133,7 +137,8 @@ class Logger(object):
             try:
                 print(line, flush=True)
             except UnicodeEncodeError:
-                print(line.encode("utf-8", "replace").decode("utf-8"), flush=True)
+                enc = getattr(sys.stdout, "encoding", None) or "ascii"
+                print(line.encode(enc, "replace").decode(enc), flush=True)
             if self.fh is not None:
                 try:
                     self.fh.write(line + "\n")
